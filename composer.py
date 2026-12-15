@@ -1,49 +1,86 @@
 """Code picks the signal and facts; an optional LLM only rewords them."""
 import json, os, re, urllib.request
 
-def pct(x): return f"{abs(round(x*100))}%"
+def pct(x):
+    try:
+        return f"{abs(round(float(x)*100))}%"
+    except (TypeError, ValueError):
+        return ""
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
 def nice(s): return str(s).replace("_", " ")
 
 def who(m):
-    i = m.get("identity", {}); n = i.get("owner_first_name")
+    m = as_dict(m)
+    i = as_dict(m.get("identity")); n = i.get("owner_first_name")
     if not n: return i.get("name", "there")
     return f"Dr. {n.removeprefix('Dr. ')}" if m.get("category_slug") == "dentists" else n
 
 def offer(m):
-    return next((o["title"] for o in m.get("offers", []) if o.get("status") == "active"), None)
+    m = as_dict(m)
+    return next((o.get("title") for o in (m.get("offers") or [])
+                 if isinstance(o, dict) and o.get("status") == "active" and o.get("title")), None)
+
+
+CUSTOMER_TRIGGER_SCOPES = {
+    "recall_due": {"recall_reminders"},
+    "appointment_tomorrow": {"appointment_reminders"},
+    "chronic_refill_due": {"refill_reminders", "recall_alerts"},
+    "wedding_package_followup": {"bridal_package_followup"},
+    "trial_followup": {"kids_program_updates"},
+    "customer_lapsed_hard": {"winback_offers"},
+}
+
+
+def has_consent(customer, scope):
+    scopes = as_dict(as_dict(customer).get("consent")).get("scope", [])
+    return scope in scopes if isinstance(scopes, (list, tuple, set)) else False
 
 def hindi(m, c=None):
-    if c: return str(c.get("identity", {}).get("language_pref", "")).startswith("hi")
-    return "hi" in m.get("identity", {}).get("languages", [])
+    m, c = as_dict(m), as_dict(c)
+    if c: return str(as_dict(c.get("identity")).get("language_pref", "")).lower().startswith("hi")
+    languages = as_dict(m.get("identity")).get("languages", [])
+    return isinstance(languages, (list, tuple, set)) and "hi" in languages
 
 def digest(cat, p, kind=None):
-    items = cat.get("digest", [])
+    cat, p = as_dict(cat), as_dict(p)
+    items = [item for item in (cat.get("digest") or []) if isinstance(item, dict)]
     ref = p.get("top_item_id") or p.get("digest_item_id") or p.get("alert_id")
     if isinstance(p.get("top_item"), dict): return p["top_item"]
     return next((d for d in items if d.get("id") == ref), None) or next((d for d in items if d.get("kind") == kind), None)
 
 def best_signal(cat, m):
     """For empty or unknown triggers: the strongest TRUE thing about this merchant."""
-    perf, peer = m.get("performance", {}), cat.get("peer_stats", {})
-    d, agg, loc = perf.get("delta_7d", {}), m.get("customer_aggregate", {}), m["identity"].get("locality", "your area")
-    if d.get("calls_pct", 0) <= -0.1:
+    cat, m = as_dict(cat), as_dict(m)
+    perf, peer = as_dict(m.get("performance")), as_dict(as_dict(cat).get("peer_stats"))
+    d, agg = as_dict(perf.get("delta_7d")), as_dict(m.get("customer_aggregate"))
+    loc = as_dict(m.get("identity")).get("locality") or "your area"
+    if isinstance(d.get("calls_pct"), (int, float)) and d["calls_pct"] <= -0.1:
         return f"your calls are down {pct(d['calls_pct'])} over the last 7 days (your dashboard)", "a Google post to win them back"
     ctr, pc = perf.get("ctr"), peer.get("avg_ctr")
-    if ctr and pc and ctr < pc:
+    if isinstance(ctr, (int, float)) and isinstance(pc, (int, float)) and ctr < pc and perf.get("views") is not None:
         return f"your listing got {perf.get('views')} views in {perf.get('window_days',30)} days, but CTR is {ctr*100:.1f}% against a {pc*100:.1f}% category average", "a sharper Google post to lift it"
     if agg.get("lapsed_180d_plus"):
         return f"{agg['lapsed_180d_plus']} of your customers haven't visited in 180+ days (your records)", "a short win-back WhatsApp for them"
-    if d.get("views_pct", 0) >= 0.1:
+    if isinstance(d.get("views_pct"), (int, float)) and d["views_pct"] >= 0.1:
         return f"your views are up {pct(d['views_pct'])} over 7 days", "a post to turn that attention into calls"
-    return f"your listing in {loc} got {perf.get('views')} views and {perf.get('calls')} calls in {perf.get('window_days',30)} days", "a fresh Google post to get more calls"
+    if perf.get("views") is not None and perf.get("calls") is not None:
+        return f"your listing in {loc} got {perf.get('views')} views and {perf.get('calls')} calls in {perf.get('window_days',30)} days", "a fresh Google post to get more calls"
+    return f"your listing in {loc} could use a fresh update", "a Google post based on your current offer"
 
 def merchant_msg(cat, m, t):
     """Returns (why_now_with_fact, thing_we_will_draft)."""
-    k, p, o = t.get("kind", ""), t.get("payload", {}), offer(m)
-    perf, agg = m.get("performance", {}), m.get("customer_aggregate", {})
+    cat, m, t = as_dict(cat), as_dict(m), as_dict(t)
+    k, p, o = t.get("kind", ""), as_dict(t.get("payload")), offer(m)
+    perf, agg = as_dict(m.get("performance")), as_dict(m.get("customer_aggregate"))
     d = digest(cat, p, {"research_digest": "research", "regulation_change": "compliance", "cde_opportunity": "cde"}.get(k))
     if k in ("research_digest", "regulation_change", "cde_opportunity", "supply_alert") and d:
-        fact = f"{d['title']} ({d.get('source','category digest')})"
+        title = d.get("title") or d.get("summary")
+        if not title:
+            return best_signal(cat, m)
+        fact = f"{title} ({d.get('source','category digest')})"
         if d.get("trial_n"): fact += f", {d['trial_n']}-patient study"
         if p.get("deadline_iso"): fact += f"; deadline {p['deadline_iso']}"
         if p.get("affected_batches"): fact += f"; {p.get('molecule')} batches {', '.join(p['affected_batches'])} from {p.get('manufacturer')}"
@@ -52,35 +89,77 @@ def merchant_msg(cat, m, t):
         return fact, {"supply_alert": "the customer notice and a shelf checklist", "regulation_change": "a compliance checklist"}.get(k, "a 3-line summary you can use")
     if p.get("placeholder"): return best_signal(cat, m)
     if k in ("perf_dip", "seasonal_perf_dip"):
-        f = f"your {p['metric']} are down {pct(p['delta_pct'])} in {p.get('window','7d').replace('7d','the last 7 days')}"
+        raw_delta = p.get("delta_pct")
+        metric, delta = p.get("metric"), pct(raw_delta)
+        if not metric or not delta or not isinstance(raw_delta, (int, float)) or raw_delta >= 0: return best_signal(cat, m)
+        window = str(p.get("window") or "7d").replace("7d", "the last 7 days")
+        f = f"your {nice(metric)} are down {delta} in {window}"
         if p.get("is_expected_seasonal"):
             return f + f". This looks seasonal ({nice(p.get('season_note',''))}), so I'd hold ad spend and focus on existing members", "a retention message for them"
         return f, "a recovery post" + (f" around {o}" if o else "")
     if k == "perf_spike":
-        return f"your {p['metric']} are up {pct(p['delta_pct'])} in {p.get('window','7d').replace('7d','the last 7 days')}" + (f", likely from your {nice(p['likely_driver'])}" if p.get("likely_driver") else ""), "a follow-up post while it's working"
+        raw_delta = p.get("delta_pct")
+        metric, delta = p.get("metric"), pct(raw_delta)
+        if not metric or not delta or not isinstance(raw_delta, (int, float)) or raw_delta <= 0: return best_signal(cat, m)
+        window = str(p.get("window") or "7d").replace("7d", "the last 7 days")
+        return f"your {nice(metric)} are up {delta} in {window}" + (f", likely from your {nice(p['likely_driver'])}" if p.get("likely_driver") else ""), "a follow-up post while it's working"
     if k == "renewal_due":
-        return f"your {p.get('plan')} plan ends in {p.get('days_remaining')} days (₹{p.get('renewal_amount')}). Last {perf.get('window_days',30)} days: {perf.get('views')} views, {perf.get('calls')} calls", "a summary of what the plan delivered"
+        facts = []
+        if p.get("plan"): facts.append(f"your {p['plan']} plan")
+        if p.get("days_remaining") is not None: facts.append(f"ends in {p['days_remaining']} days")
+        if p.get("renewal_amount") is not None: facts.append(f"renews at ₹{p['renewal_amount']}")
+        if perf.get("views") is not None and perf.get("calls") is not None:
+            facts.append(f"last {perf.get('window_days',30)} days: {perf['views']} views and {perf['calls']} calls")
+        if facts: return ", ".join(facts), "a summary of what the plan delivered"
+        return best_signal(cat, m)
     if k == "competitor_opened" and p.get("competitor_name"):
-        return f"{p['competitor_name']} opened {p.get('distance_km')} km from you with {p.get('their_offer')}. I wouldn't start a price war" + (f"; your {o} is live" if o else ""), "a post on what makes you worth choosing"
+        details = []
+        if p.get("distance_km") is not None: details.append(f"{p['distance_km']} km away")
+        if p.get("their_offer"): details.append(f"offering {p['their_offer']}")
+        context = " " + " and ".join(details) if details else ""
+        return f"{p['competitor_name']} opened{context}. I wouldn't start a price war" + (f"; your {o} is live" if o else ""), "a post on what makes you worth choosing"
     if k == "ipl_match_today":
         x = digest(cat, {}, "seasonal")
         if not p.get("is_weeknight") and x:
-            return f"{p.get('match')} is on today, but it's not a weeknight. I'd skip a dine-in match promo: {x.get('summary','').split('.')[1].strip()} ({x.get('source')})", "a delivery post" + (f" for {o}" if o else "")
+            parts = [part.strip() for part in x.get("summary", "").split(".") if part.strip()]
+            caveat = parts[1] if len(parts) > 1 else (parts[0] if parts else "")
+            detail = f" {caveat} ({x.get('source')})" if caveat else ""
+            return f"{p.get('match')} is on today, but it's not a weeknight. I'd skip a dine-in match promo.{detail}", "a delivery post" + (f" for {o}" if o else "")
         return f"{p.get('match')} at {p.get('venue')} today", "a match-night combo post"
     if k == "review_theme_emerged":
-        return f"{p.get('occurrences_30d')} reviews in 30 days mention {nice(p.get('theme'))}" + (f" (“{p['common_quote']}”)" if p.get("common_quote") else ""), "a reply to those reviews"
+        if p.get("theme") and p.get("occurrences_30d") is not None:
+            return f"{p['occurrences_30d']} reviews in 30 days mention {nice(p['theme'])}" + (f" (“{p['common_quote']}”)" if p.get("common_quote") else ""), "a reply to those reviews"
+        return best_signal(cat, m)
     if k == "milestone_reached":
-        return f"you're at {p.get('value_now')} reviews, just {p.get('milestone_value',0)-p.get('value_now',0)} short of {p.get('milestone_value')}", "a review request to send recent customers"
+        now, target = p.get("value_now"), p.get("milestone_value")
+        if isinstance(now, (int, float)) and isinstance(target, (int, float)):
+            return f"you're at {now} reviews, just {max(0, target-now)} short of {target}", "a review request to send recent customers"
+        return best_signal(cat, m)
     if k == "curious_ask_due":
-        return f"quick one: what are customers asking for most this week? Your listing had {perf.get('views')} views in {perf.get('window_days',30)} days", "a post around your answer"
+        views = perf.get("views")
+        fact = f"Your listing had {views} views in {perf.get('window_days',30)} days. " if views is not None else ""
+        return f"{fact}Quick one: what are customers asking for most this week?", "a post around your answer"
     if k == "active_planning_intent":
-        return f"picking up your {nice(p.get('intent_topic'))} idea" + (f", building on your {o}" if o else ""), "a one-page offer with tiers for you to edit"
+        topic = p.get("intent_topic")
+        if not topic: return best_signal(cat, m)
+        return f"picking up your {nice(topic)} idea" + (f", building on your {o}" if o else ""), "a one-page offer with tiers for you to edit"
     if k == "winback_eligible":
-        return f"{p.get('days_since_expiry')} days since your plan expired, performance is down {pct(p.get('perf_dip_pct',0))} and {p.get('lapsed_customers_added_since_expiry')} more customers have lapsed", "a win-back message for those customers"
+        days, lapsed, delta = p.get("days_since_expiry"), p.get("lapsed_customers_added_since_expiry"), pct(p.get("perf_dip_pct"))
+        facts = []
+        if days is not None: facts.append(f"{days} days since your plan expired")
+        if delta: facts.append(f"performance is down {delta}")
+        if lapsed is not None: facts.append(f"{lapsed} more customers have lapsed")
+        if facts: return ", ".join(facts), "a win-back message for those customers"
+        return best_signal(cat, m)
     if k == "gbp_unverified":
-        return f"your Google profile is still unverified; verification ({nice(p.get('verification_path'))}) has an estimated {pct(p.get('estimated_uplift_pct',0))} uplift", "the step-by-step for it"
+        detail = f" via {nice(p['verification_path'])}" if p.get("verification_path") else ""
+        uplift = pct(p.get("estimated_uplift_pct"))
+        suffix = f"; the supplied estimate is {uplift} uplift" if uplift else ""
+        return f"your Google profile is still unverified{detail}{suffix}", "the step-by-step for it"
     if k == "festival_upcoming":
-        return f"{p.get('festival')} is {p.get('days_until')} days away" + (". Too early to discount, but right for planning" if p.get("days_until",0) > 60 else ""), "a simple festive plan"
+        festival, days = p.get("festival"), p.get("days_until")
+        if not festival or not isinstance(days, (int, float)): return best_signal(cat, m)
+        return f"{festival} is {days} days away" + (". Too early to discount, but right for planning" if days > 60 else ""), "a simple festive plan"
     if k == "category_seasonal":
         return f"{nice(p.get('season'))} demand shift: {', '.join(nice(x)+'%' for x in p.get('trends',[]))}", "a shelf and Google post plan"
     if k == "dormant_with_vera":
@@ -88,27 +167,39 @@ def merchant_msg(cat, m, t):
     return best_signal(cat, m)
 
 def customer_msg(cat, m, t, c):
-    k, p, o, hi = t.get("kind", ""), t.get("payload", {}), offer(m), hindi(m, c)
-    name, biz = c["identity"]["name"].split(" (")[0], m["identity"]["name"]
-    rel = c.get("relationship", {})
+    cat, m, t, c = as_dict(cat), as_dict(m), as_dict(t), as_dict(c)
+    k, p, o, hi = t.get("kind", ""), as_dict(t.get("payload")), offer(m), hindi(m, c)
+    identity = as_dict(c.get("identity"))
+    name = identity.get("name", "there").split(" (")[0].strip() or "there"
+    biz = as_dict(m.get("identity")).get("name", "the team")
+    rel = as_dict(c.get("relationship"))
     slots = p.get("available_slots") or p.get("next_session_options") or []
+    molecules = p.get("molecule_list", [])
+    molecules = molecules if isinstance(molecules, (list, tuple)) else []
     why = {"recall_due": f"your {nice(p.get('service_due','follow-up'))} is due",
-           "chronic_refill_due": f"your {', '.join(p.get('molecule_list',[])) or 'regular medicines'} refill is due" + (f" (runs out {p['stock_runs_out_iso'][:10]})" if p.get("stock_runs_out_iso") else ""),
+           "chronic_refill_due": f"your {', '.join(str(x) for x in molecules) or 'regular medicines'} refill is due" + (f" (runs out {p['stock_runs_out_iso'][:10]})" if p.get("stock_runs_out_iso") else ""),
            "wedding_package_followup": f"{p.get('days_to_wedding','a few')} days to your wedding, a good time to start skin prep",
            "trial_followup": "hope you enjoyed your trial session",
-           "appointment_tomorrow": "a reminder about your appointment tomorrow"}.get(k) or f"it's been a while since your visit on {rel.get('last_visit')}"
+           "appointment_tomorrow": "a reminder about your appointment tomorrow",
+           "customer_lapsed_hard": (f"it's been {p['days_since_last_visit']} days since your last visit" if p.get("days_since_last_visit") is not None else "we'd be glad to welcome you back")}.get(k) or (f"it's been a while since your visit on {rel['last_visit']}" if rel.get("last_visit") else "we'd be glad to help you plan your next visit")
     body = f"Hi {name}, {biz} here. {why[0].upper()+why[1:]}."
-    if o and k != "appointment_tomorrow": body += f" Current offer: {o}."
-    if slots:
-        body += " " + " ".join(f"Reply {i} for {s['label']}." for i, s in enumerate(slots[:2], 1)); cta = "multi_choice_slot"
+    if o and has_consent(c, "promotional_offers"):
+        body += f" Current offer: {o}."
+    valid_slots = [s for s in slots if isinstance(s, dict) and s.get("label")][:2]
+    if valid_slots:
+        body += " " + " ".join(f"Reply {i} for {s['label']}." for i, s in enumerate(valid_slots, 1)); cta = "multi_choice_slot"
     else:
-        body += " Reply YES karein, hum time set kar denge." if hi else " Reply YES and we'll set a time."; cta = "binary_yes_no"
+        body += " Reply YES karein, team available times share karegi." if hi else " Reply YES and the team can share available times."; cta = "binary_yes_no"
     return body, cta
 
 def consented(t, c):
-    scope = " ".join(c.get("consent", {}).get("scope", []))
-    need = {"recall_due": "recall", "appointment_tomorrow": "appointment", "chronic_refill_due": "refill"}.get(t.get("kind"))
-    return bool(scope) and c.get("preferences", {}).get("reminder_opt_in", True) and (not need or need in scope)
+    t, c = as_dict(t), as_dict(c)
+    needed = CUSTOMER_TRIGGER_SCOPES.get(t.get("kind"), set())
+    # Unknown customer-trigger types default to no outreach until their consent scope is explicit.
+    if not needed or c.get("preferences", {}).get("reminder_opt_in") is not True:
+        return False
+    scopes = as_dict(c.get("consent")).get("scope", [])
+    return isinstance(scopes, (list, tuple, set)) and bool(needed.intersection(scopes))
 
 CACHE = {}
 def polish(draft, cat, hi):
@@ -132,6 +223,10 @@ def polish(draft, cat, hi):
     return out
 
 def compose(category, merchant, trigger, customer=None):
+    category, merchant, trigger = as_dict(category), as_dict(merchant), as_dict(trigger)
+    customer = as_dict(customer)
+    trigger = dict(trigger)
+    trigger["payload"] = as_dict(trigger.get("payload"))
     why = f"{nice(trigger.get('kind'))} trigger"
     if customer and consented(trigger, customer):
         body, cta = customer_msg(category, merchant, trigger, customer); send_as = "merchant_on_behalf"; hi = hindi(merchant, customer)
